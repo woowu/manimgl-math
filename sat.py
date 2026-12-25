@@ -23,6 +23,7 @@ BASELINE_COLOR = "#8FA3B8"               # Muted slate-blue
 SQUARE_COLOR = "#5AA9E6"                 # Sky/steel blue
 TRIANGLE_COLOR = "#38B2AC"               # Bright teal
 GAP_COLOR = "#E5B85B"                    # Warm gold
+CROSS_COLOR = "#EF4444"                  # Crisp red for intersection bullets
 
 # Alternate themes (uncomment one block to switch palettes):
 #
@@ -50,6 +51,7 @@ GAP_COLOR = "#E5B85B"                    # Warm gold
 # Subtle translucent fill inside the square and triangle.
 SHAPE_FILL_OPACITY = 0.14
 GHOST_OPACITY = 0.55  # Opacity of the dashed starting-position outline
+CROSS_RADIUS = 0.09   # Radius of each red intersection bullet
 
 # When False, `wait_for_key` simply pauses for PAUSE_SECONDS (for rendering).
 # When True, it waits for Space, Return, or keypad Enter in the window.
@@ -154,6 +156,143 @@ def make_equal_leg_tick(
         b = center + perp_dir * (bar_len / 2.0)
         group.add(Line(a, b, color=color, stroke_width=stroke_width))
     return group
+
+
+def _cross2d(u: np.ndarray, v: np.ndarray) -> float:
+    """Return the 2D scalar cross product (z-component) of vectors u and v."""
+    return float(u[0] * v[1] - u[1] * v[0])
+
+
+def segment_intersection(
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+    d: np.ndarray,
+    tol: float = 1e-6,
+) -> np.ndarray | None:
+    """Return the intersection point of segments AB and CD, or None.
+
+    Returns None when the segments do not meet or are parallel/collinear.
+    """
+    r = b - a
+    s = d - c
+    denom = _cross2d(r, s)
+    if abs(denom) < tol:
+        return None
+
+    t = _cross2d(c - a, s) / denom
+    u = _cross2d(c - a, r) / denom
+    if -tol <= t <= 1.0 + tol and -tol <= u <= 1.0 + tol:
+        pt = a + t * r
+        return np.array([pt[0], pt[1], 0.0])
+    return None
+
+
+def find_cross_points(
+    edges_a: list[tuple[np.ndarray, np.ndarray]],
+    edges_b: list[tuple[np.ndarray, np.ndarray]],
+    dedup_tol: float = 1e-3,
+) -> list[np.ndarray]:
+    """Find unique intersection points across two lists of 2D line segments."""
+    points: list[np.ndarray] = []
+    for a, b in edges_a:
+        for c, d in edges_b:
+            pt = segment_intersection(a, b, c, d)
+            if pt is None:
+                continue
+            # Merge near-identical points when corners coincide with vertices.
+            if not any(np.linalg.norm(pt - p) < dedup_tol for p in points):
+                points.append(pt)
+    return points
+
+
+def make_double_arrow(
+    x0: float,
+    x1: float,
+    y: float,
+    color=GAP_COLOR,
+    stroke_width: float = 2.5,
+    tip_scale: float = 0.6,
+) -> VGroup:
+    """Build a horizontal double-headed arrow flush with endpoints x0 and x1."""
+    left_tip = (
+        ArrowTip(angle=PI)
+        .scale(tip_scale)
+        .set_color(color)
+        .move_to([x0, y, 0], aligned_edge=LEFT)
+    )
+    right_tip = (
+        ArrowTip(angle=0)
+        .scale(tip_scale)
+        .set_color(color)
+        .move_to([x1, y, 0], aligned_edge=RIGHT)
+    )
+
+    # Scale tips down for very short live gaps so they never overlap x0/x1.
+    span = x1 - x0
+    tip_w = left_tip.get_width()
+    if span < 2 * tip_w:
+        shrink = max(0.05, span / (2 * tip_w))
+        left_tip.scale(shrink, about_point=[x0, y, 0])
+        right_tip.scale(shrink, about_point=[x1, y, 0])
+        tip_w = left_tip.get_width()
+
+    # Tuck shaft ends inside the arrowheads so the line never pokes past tips.
+    inset = tip_w * 0.7
+    group = VGroup()
+    if span > 2 * inset:
+        line = Line(
+            [x0 + inset, y, 0],
+            [x1 - inset, y, 0],
+            color=color,
+            stroke_width=stroke_width,
+        )
+        group.add(line)
+    group.add(left_tip, right_tip)
+    return group
+
+
+def make_dimension_indicator(
+    x0: float,
+    x1: float,
+    base_y: float,
+    dim_y: float,
+    text: str,
+    color=BASELINE_COLOR,
+) -> VGroup:
+    """Build a static dimension with drop ticks, double arrow, and label."""
+    ticks = VGroup(
+        Line(
+            [x0, base_y, 0],
+            [x0, dim_y - 0.10, 0],
+            color=color,
+            stroke_width=1.5,
+        ),
+        Line(
+            [x1, base_y, 0],
+            [x1, dim_y - 0.10, 0],
+            color=color,
+            stroke_width=1.5,
+        ),
+    )
+    arrow = make_double_arrow(x0, x1, dim_y, color=color)
+    label = make_label(text)
+    label.move_to([(x0 + x1) / 2.0, dim_y - 0.30, 0])
+    return VGroup(ticks, arrow, label)
+
+
+def make_cross_bullets(
+    points: list[np.ndarray],
+    color=CROSS_COLOR,
+    radius: float = CROSS_RADIUS,
+) -> VGroup:
+    """Create solid circular bullets positioned at each intersection point."""
+    bullets = VGroup()
+    for pt in points:
+        dot = Dot(point=pt, radius=radius, color=color)
+        dot.set_fill(color, opacity=1.0)
+        bullets.add(dot)
+    return bullets
 
 
 # ---------------------------------------------------------------------------
@@ -309,40 +448,39 @@ class SquareApproachingTriangle(Scene):
             stroke_width=3,
         )
 
+        # Fixed reference dimensions aligned below the baseline for the
+        # square side (8), original gap (10), and triangle hypotenuse (26).
+        ref_dim_y = baseline_y - 0.65
+        sq_side_indicator = make_dimension_indicator(
+            sq_left_start, sq_right_start, baseline_y, ref_dim_y,
+            f"{square_side:g}",
+        )
+        orig_gap_indicator = make_dimension_indicator(
+            sq_right_start, tri_left_x, baseline_y, ref_dim_y, f"{gap:g}"
+        )
+        hyp_indicator = make_dimension_indicator(
+            tri_left_x, tri_right_x, baseline_y, ref_dim_y, f"{hypotenuse:g}"
+        )
+
         # ValueTracker stores the animated x-coordinate of the square's right.
         sq_right_tracker = ValueTracker(sq_right_start)
 
         def make_gap_indicator() -> VGroup:
-            """Rebuild the gap arrow/label (or status) from the tracker."""
+            """Rebuild the live gap arrow/label (or status) from tracker."""
             current_sq_right = sq_right_tracker.get_value()
-            y = baseline_y - 0.75
+            y = baseline_y - 1.45
             group = VGroup()
 
             # Tolerance (1e-3) avoids showing "gap = 0.0" from float rounding.
             if tri_left_x - current_sq_right > 1e-3:
                 dist_units = (tri_left_x - current_sq_right) / scale
-                line = Line(
-                    [current_sq_right, y, 0],
-                    [tri_left_x, y, 0],
-                    color=GAP_COLOR,
-                    stroke_width=2.5,
-                )
-                left_tip = (
-                    ArrowTip(angle=PI)
-                    .scale(0.6)
-                    .set_color(GAP_COLOR)
-                    .move_to([current_sq_right, y, 0])
-                )
-                right_tip = (
-                    ArrowTip(angle=0)
-                    .scale(0.6)
-                    .set_color(GAP_COLOR)
-                    .move_to([tri_left_x, y, 0])
+                arrow = make_double_arrow(
+                    current_sq_right, tri_left_x, y, color=GAP_COLOR
                 )
                 label = make_label(f"gap = {dist_units:.1f}")
                 label_x = (current_sq_right + tri_left_x) / 2.0
                 label.move_to([label_x, y - 0.32, 0])
-                group.add(line, left_tip, right_tip, label)
+                group.add(arrow, label)
             else:
                 status = make_label("crossing / exited", font_size=20)
                 status.move_to([tri_apex_x, y - 0.32, 0])
@@ -358,16 +496,6 @@ class SquareApproachingTriangle(Scene):
         sq_label = make_label("Square")
         sq_label.add_updater(lambda m: m.move_to(square.get_center()))
 
-        sq_top_label = make_label("8")
-        sq_top_label.add_updater(
-            lambda m: m.move_to(
-                [square.get_center()[0], square.get_top()[1] + 0.25, 0]
-            )
-        )
-
-        tri_label = make_label("Hyp = 26")
-        tri_label.move_to([tri_apex_x, baseline_y - 0.35, 0])
-
         # 5. Intro animations
         self.play(ShowCreation(baseline))
         self.add(start_square_ghost)
@@ -379,8 +507,9 @@ class SquareApproachingTriangle(Scene):
         )
         self.play(
             FadeIn(sq_label),
-            FadeIn(sq_top_label),
-            FadeIn(tri_label),
+            FadeIn(sq_side_indicator),
+            FadeIn(orig_gap_indicator),
+            FadeIn(hyp_indicator),
             FadeIn(gap_indicator),
         )
         self.wait(0.6)
@@ -396,17 +525,49 @@ class SquareApproachingTriangle(Scene):
             )
             self.wait(0.25)
 
+        # Triangle's slanted legs used to find cross points at each pause.
+        # Add (p_left, p_right) here if you also want baseline-corner bullets.
+        tri_leg_edges = [(p_left, p_apex), (p_apex, p_right)]
+
+        def current_sq_edges() -> list[tuple[np.ndarray, np.ndarray]]:
+            """Return the square's 4 edges from the tracked x-position."""
+            x1 = sq_right_tracker.get_value()
+            x0 = x1 - s_len
+            y0 = baseline_y
+            y1 = baseline_y + s_len
+            bl = np.array([x0, y0, 0.0])
+            br = np.array([x1, y0, 0.0])
+            tr = np.array([x1, y1, 0.0])
+            tl = np.array([x0, y1, 0.0])
+            return [(bl, br), (br, tr), (tr, tl), (tl, bl)]
+
+        def show_cross_bullets() -> VGroup:
+            """Fade in a red bullet at each current cross point."""
+            pts = find_cross_points(tri_leg_edges, current_sq_edges())
+            bullets = make_cross_bullets(pts)
+            if len(bullets) > 0:
+                self.play(FadeIn(bullets), run_time=0.25)
+            return bullets
+
+        def clear_cross_bullets(bullets: VGroup) -> None:
+            """Fade out the previous position's bullets before moving."""
+            if len(bullets) > 0:
+                self.play(FadeOut(bullets), run_time=0.2)
+
         # 6. Phase 1: close the 10-unit gap until touching the triangle
         for step in phase1_steps:
             move_square(step)
 
+        active_bullets = show_cross_bullets()
         self.wait_for_key("First pass done - press SPACE to continue")
 
         # 7. Phase 2: step through and exit the triangle (26 + 8 = 34 units)
         total_steps = len(pass_through_steps)
         traveled = 0
         for i, step in enumerate(pass_through_steps, start=1):
+            clear_cross_bullets(active_bullets)
             move_square(step)
+            active_bullets = show_cross_bullets()
             traveled += step
             if i < total_steps:
                 self.wait_for_key(
