@@ -1,0 +1,5 @@
+.DS_Store
+*~
+*.bak
+videos/
+__pycache__/
